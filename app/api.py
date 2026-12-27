@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import asdict
 from datetime import datetime, timezone
 
@@ -195,7 +196,10 @@ def health():
 
 
 if __name__ == "__main__":
+    host = os.environ.get("HOST", "127.0.0.1")
+    port = int(os.environ.get("PORT", "5001"))
+    debug = os.environ.get("FLASK_DEBUG", "false").lower() in ("1", "true", "yes")
     print(f"QuantumProof Ops API v{APP_VERSION}")
     print(f"FHE Available: {HAS_FHE}")
-    print("Starting server at http://localhost:5001")
-    app.run(debug=True, port=5001, host="0.0.0.0")
+    print(f"Starting server at http://{host}:{port}")
+    app.run(debug=debug, port=port, host=host)
