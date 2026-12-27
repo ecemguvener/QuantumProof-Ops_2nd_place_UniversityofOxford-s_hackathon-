@@ -12,6 +12,7 @@ from flask_cors import CORS
 from main import APP_VERSION, HAS_FHE, run_once
 
 app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 1 * 1024 * 1024
 CORS(app)
 
 
@@ -172,8 +173,9 @@ def compute():
         )
 
         return jsonify({"success": True, "result": result_dict})
-    except Exception as exc:  # pragma: no cover - demo API resilience path
-        return jsonify({"success": False, "error": str(exc)}), 500
+    except Exception:  # pragma: no cover - demo API resilience path
+        app.logger.exception("Compute request failed")
+        return jsonify({"success": False, "error": "Internal processing error"}), 500
 
 
 @app.route("/api/quantum/simulate", methods=["POST"])
@@ -185,8 +187,9 @@ def quantum_simulate():
         current_mode = data.get("currentMode", "NORMAL")
         simulation = simulate_quantum_threat(attack_type, current_mode)
         return jsonify({"success": True, "simulation": simulation})
-    except Exception as exc:
-        return jsonify({"success": False, "error": str(exc)}), 400
+    except Exception:
+        app.logger.exception("Simulation request failed")
+        return jsonify({"success": False, "error": "Invalid simulation request"}), 400
 
 
 @app.route("/api/health", methods=["GET"])
