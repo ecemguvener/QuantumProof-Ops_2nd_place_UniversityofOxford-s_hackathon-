@@ -1,36 +1,37 @@
 #!/usr/bin/env python3
-"""QuantumProof Ops - REAL FHE using Microsoft SEAL (via TenSEAL)."""
+"""QuantumProof Ops - Verifiable Private Compute Engine (FHE + Groth16 ZK + ML-DSA/ML-KEM)."""
 
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
-import shutil
-import subprocess
-import tempfile
+import sys
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-try:
-    import tenseal as ts
-    HAS_FHE = True
-except ImportError:
-    HAS_FHE = False
-    print("WARNING: TenSEAL not installed. Run: pip install tenseal numpy")
+# Support running both as `python3 app/main.py` and importing as `app.main`
+_APP_DIR = str(Path(__file__).resolve().parent)
+if _APP_DIR not in sys.path:
+    sys.path.insert(0, _APP_DIR)
 
-APP_VERSION = "2.1.0-SEAL-FHE-SNARKJS"
-CIRCUIT_VERSION = "fhe-seal-v1"
-REAL_ZK_CIRCUIT_VERSION = "loan-signal-groth16-v1"
+from fhe_engine import HAS_FHE, get_fhe_engine
+from policies import DEFAULT_POLICY_ID, evaluate_policy_decision, get_policy
+from pq_engine import HAS_ML_DSA, HAS_ML_KEM, get_pq_engine
+from zk_engine import (
+    FALLBACK_CIRCUIT_VERSION,
+    REAL_ZK_CIRCUIT_VERSION,
+    compute_weighted_signal,
+    decode_bn254_signed,
+    prove_groth16,
+    real_zk_ready,
+    verify_groth16,
+)
 
-ZK_ROOT = Path(__file__).resolve().parent.parent / "zk"
-ZK_ARTIFACTS = ZK_ROOT / "artifacts"
-ZK_WASM = ZK_ARTIFACTS / "loan_signal_js" / "loan_signal.wasm"
-ZK_ZKEY = ZK_ARTIFACTS / "loan_signal_final.zkey"
-ZK_VKEY = ZK_ARTIFACTS / "verification_key.json"
+APP_VERSION = "3.0.0-FHE-ZK-PQ"
 
 
 @dataclass
@@ -40,6 +41,8 @@ class BenchmarkMetrics:
     encryption_time_ms: int
     computation_time_ms: int
     proof_time_ms: int
+    pq_sign_time_ms: int = 0
+    pq_kem_time_ms: int = 0
 
 
 @dataclass
@@ -50,6 +53,13 @@ class ProofArtifact:
     input_fingerprint: str
     crypto_primitives_used: list[str]
     fhe_parameters: dict[str, Any]
+    proof_json: dict[str, Any] | None = None
+    public_signals: list[str] | None = None
+    weighted_signal: int | None = None
+    zk_mode: str = "simulated-fallback"
+    pq_signature: dict[str, Any] = field(default_factory=dict)
+    pq_kem: dict[str, Any] = field(default_factory=dict)
+    signed_payload: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -76,287 +86,294 @@ def compute_input_fingerprint(sensitive_input: str) -> str:
     return stable_hash(f"fingerprint::{sensitive_input}")
 
 
-def parse_loan_profile(sensitive_input: str) -> tuple[int, int] | None:
-    """Parse loan::<credit>::<dti>::<income>::<purpose> into (credit, dti_bp)."""
-    if not sensitive_input.startswith("loan::"):
-        return None
+def parse_loan_features(sensitive_input: str, scenario: str) -> tuple[int, float, float, bool]:
+    """Parse `loan::<credit>::<dti>::<income>::<purpose>` into (credit_score, dti_pct, annual_income, is_loan)."""
+    if sensitive_input.startswith("loan::"):
+        parts = sensitive_input.split("::")
+        if len(parts) >= 4:
+            try:
+                credit = max(300, min(850, int(float(parts[1]))))
+                dti = max(0.0, min(100.0, float(parts[2])))
+                income = max(1.0, float(parts[3]))
+                return credit, dti, income, True
+            except (TypeError, ValueError):
+                pass
 
-    parts = sensitive_input.split("::")
-    if len(parts) < 4:
-        return None
-
-    try:
-        credit_score = int(float(parts[1]))
-        dti_bp = int(round(float(parts[2]) * 100))
-    except (TypeError, ValueError):
-        return None
-
-    return credit_score, dti_bp
-
-
-def derive_loan_inputs(sensitive_input: str, scenario: str) -> tuple[int, int]:
-    """Always produce valid private inputs for the loan_signal ZK circuit."""
-    parsed = parse_loan_profile(sensitive_input)
-    if parsed:
-        credit_score, dti_bp = parsed
-        return max(300, min(850, credit_score)), max(0, min(10000, dti_bp))
-
-    # Fallback deterministic derivation for non-loan scenarios.
-    credit_score = 300 + (int(stable_hash(sensitive_input)[:8], 16) % 551)
-    dti_bp = int(stable_hash(scenario)[:6], 16) % 10001
-    return credit_score, dti_bp
+    # Deterministic fallback for generic non-loan CLI strings.
+    credit = 300 + (int(stable_hash(sensitive_input)[:8], 16) % 551)
+    dti = float(int(stable_hash(scenario)[:6], 16) % 10001) / 100.0
+    income = 75000.0
+    return credit, dti, income, False
 
 
-def real_zk_ready() -> bool:
-    return (
-        shutil.which("snarkjs") is not None
-        and ZK_WASM.exists()
-        and ZK_ZKEY.exists()
-        and ZK_VKEY.exists()
-    )
+def perform_fhe_scoring(
+    credit_score: int,
+    dti_pct: float,
+    annual_income: float,
+    scenario: str,
+    force_fallback: bool,
+) -> tuple[dict[str, Any], str, int, int, dict[str, Any]]:
+    """Run real CKKS homomorphic linear scoring on [credit_score, dti_pct, income_k], or honest plaintext fallback."""
+    policy = get_policy(scenario)
+    income_k = min(annual_income / 1000.0, 500.0)
+    features = [float(credit_score), float(dti_pct), float(income_k)]
 
-
-def run_cmd(args: list[str]) -> subprocess.CompletedProcess:
-    return subprocess.run(args, check=True, text=True, capture_output=True)
-
-
-def generate_real_snarkjs_proof(credit_score: int, dti_bp: int) -> tuple[str, bool, str]:
-    """Generate and verify Groth16 proof with snarkjs; return (hash, verified, detail)."""
-    with tempfile.TemporaryDirectory(prefix="qp-zk-") as td:
-        temp_dir = Path(td)
-        input_path = temp_dir / "input.json"
-        witness_path = temp_dir / "witness.wtns"
-        proof_path = temp_dir / "proof.json"
-        public_path = temp_dir / "public.json"
-
-        input_payload = {
-            "creditScore": str(credit_score),
-            "debtToIncomeBp": str(dti_bp),
-        }
-        input_path.write_text(json.dumps(input_payload), encoding="utf-8")
-
-        run_cmd([
-            "snarkjs",
-            "wtns",
-            "calculate",
-            str(ZK_WASM),
-            str(input_path),
-            str(witness_path),
-        ])
-
-        run_cmd([
-            "snarkjs",
-            "groth16",
-            "prove",
-            str(ZK_ZKEY),
-            str(witness_path),
-            str(proof_path),
-            str(public_path),
-        ])
-
-        verify = run_cmd([
-            "snarkjs",
-            "groth16",
-            "verify",
-            str(ZK_VKEY),
-            str(public_path),
-            str(proof_path),
-        ])
-
-        verified = "OK!" in verify.stdout
-
-        proof_payload = proof_path.read_text(encoding="utf-8")
-        public_payload = public_path.read_text(encoding="utf-8")
-        proof_hash = stable_hash(f"groth16::{proof_payload}::{public_payload}")
-
-        public_values = json.loads(public_payload)
-        detail = f"public={public_values}"
-
-        return proof_hash, verified, detail
-
-
-class FHECompute:
-    """Fully Homomorphic Encryption using Microsoft SEAL (via TenSEAL)."""
-
-    def __init__(self):
-        if not HAS_FHE:
-            raise ImportError("TenSEAL required. Install: pip install tenseal")
-
-        self.context = ts.context(
-            ts.SCHEME_TYPE.CKKS,
-            poly_modulus_degree=8192,
-            coeff_mod_bit_sizes=[60, 40, 40, 60],
+    if force_fallback or not HAS_FHE:
+        raw_score = (
+            policy.bias
+            + policy.weights[0] * features[0]
+            + policy.weights[1] * features[1]
+            + policy.weights[2] * features[2]
         )
-        self.context.global_scale = 2**40
-        self.context.generate_galois_keys()
+        risk_score = int(round(max(0.0, min(100.0, raw_score))))
+        mode = "fallback-forced" if force_fallback else "fallback-no-fhe"
+        return (
+            {
+                "risk_reduction_percent": risk_score,
+                "performance_overhead_percent": 0,
+                "recommended_rollout": "phased",
+                "fhe_enabled": False,
+                "fhe_scheme": "None (plaintext fallback)",
+                "ciphertext_bytes": 0,
+                "model": policy.policy_id,
+            },
+            mode,
+            0,
+            0,
+            {"enabled": False, "scheme": "None", "real_zk_ready": real_zk_ready()},
+        )
 
-    def get_parameters(self) -> dict[str, Any]:
-        return {
-            "scheme": "CKKS",
-            "poly_modulus_degree": 8192,
-            "security_level": "128-bit",
-            "library": "Microsoft SEAL (via TenSEAL)",
-            "real_zk_ready": real_zk_ready(),
-        }
+    engine = get_fhe_engine()
+    assert engine is not None
+    risk_float, enc_ms, comp_ms, ct_bytes = engine.encrypt_and_score(
+        features=features,
+        weights=policy.weights,
+        bias=policy.bias,
+    )
+    risk_score = int(round(risk_float))
+    fhe_params = engine.get_parameters(real_zk_ready=real_zk_ready())
+    fhe_params["ciphertext_bytes"] = ct_bytes
 
-    def encrypt_and_compute(self, sensitive_value: float) -> tuple[float, int]:
-        start = time.perf_counter()
-        encrypted = ts.ckks_vector(self.context, [sensitive_value])
-        encrypted_result = (encrypted - 300.0) * 0.18181818
-        compute_time_ms = int((time.perf_counter() - start) * 1000)
-
-        result = encrypted_result.decrypt()[0]
-        result = max(0.0, min(100.0, result))
-        return result, compute_time_ms
-
-
-def perform_fhe_computation(sensitive_input: str, scenario: str) -> tuple[dict[str, Any], str, int, int]:
-    if not HAS_FHE:
-        numeric_signal = int(stable_hash(sensitive_input + scenario)[:8], 16) % 100
-        return {
-            "risk_reduction_percent": 20 + (numeric_signal % 61),
-            "performance_overhead_percent": 100,
-            "recommended_rollout": "phased",
-            "fhe_enabled": False,
-        }, "fallback-no-fhe", 0, 0
-
-    try:
-        enc_start = time.perf_counter()
-        fhe = FHECompute()
-        encryption_time_ms = int((time.perf_counter() - enc_start) * 1000)
-
-        numeric_value = (int(stable_hash(sensitive_input)[:8], 16) % 551) + 300
-        risk_score, compute_time_ms = fhe.encrypt_and_compute(float(numeric_value))
-
-        return {
-            "risk_reduction_percent": int(risk_score),
-            "performance_overhead_percent": 5000,
+    return (
+        {
+            "risk_reduction_percent": risk_score,
+            "performance_overhead_percent": int(round((enc_ms + comp_ms) * 10)),
             "recommended_rollout": "phased",
             "fhe_enabled": True,
             "fhe_scheme": "CKKS (Microsoft SEAL)",
-        }, "fhe-seal-homomorphic-encryption", encryption_time_ms, compute_time_ms
-
-    except Exception as exc:
-        print(f"FHE failed: {exc}")
-        numeric_signal = int(stable_hash(sensitive_input + scenario)[:8], 16) % 100
-        return {
-            "risk_reduction_percent": 20 + (numeric_signal % 61),
-            "performance_overhead_percent": 100,
-            "recommended_rollout": "phased",
-            "fhe_enabled": False,
-            "error": str(exc),
-        }, "fallback-error", 0, 0
+            "ciphertext_bytes": ct_bytes,
+            "model": policy.policy_id,
+        },
+        "fhe-seal-homomorphic-encryption",
+        enc_ms,
+        comp_ms,
+        fhe_params,
+    )
 
 
-def build_proof_artifact(
+def build_zk_layer(
     input_fingerprint: str,
-    sensitive_input: str,
+    credit_score: int,
+    dti_bp: int,
     scenario: str,
-    fhe_parameters: dict[str, Any],
-) -> tuple[ProofArtifact, int]:
-    """Build proof artifact using real snarkjs if available, else simulated fallback."""
-    start = time.perf_counter()
-
-    credit_score, dti_bp = derive_loan_inputs(sensitive_input, scenario)
+    client_zk_proof: dict[str, Any] | None = None,
+    client_public_signals: list[str] | None = None,
+) -> dict[str, Any]:
+    """Verify a client-supplied Groth16 proof, or generate one via snarkjs, or fall back honestly."""
+    if client_zk_proof is not None and client_public_signals is not None:
+        start = time.perf_counter()
+        if real_zk_ready():
+            verified, detail = verify_groth16(client_zk_proof, client_public_signals)
+        else:
+            verified, detail = False, "Server cannot verify Groth16 proof: snarkjs unavailable"
+        verify_ms = max(1, int((time.perf_counter() - start) * 1000))
+        proof_hash = stable_sha3(
+            f"groth16::{json.dumps(client_zk_proof, sort_keys=True)}::{json.dumps(client_public_signals)}"
+        )
+        weighted = decode_bn254_signed(client_public_signals[0]) if client_public_signals else compute_weighted_signal(credit_score, dti_bp)
+        return {
+            "zk_mode": "client-browser-groth16",
+            "circuit_version": REAL_ZK_CIRCUIT_VERSION,
+            "verified": verified,
+            "proof_hash": proof_hash,
+            "proof_json": client_zk_proof,
+            "public_signals": client_public_signals,
+            "weighted_signal": weighted,
+            "proof_time_ms": verify_ms,
+            "detail": detail,
+        }
 
     if real_zk_ready():
         try:
-            proof_hash, verified, detail = generate_real_snarkjs_proof(credit_score, dti_bp)
-            proof_time_ms = int((time.perf_counter() - start) * 1000)
-            artifact = ProofArtifact(
-                proof_hash=proof_hash,
-                verification_result=verified,
-                circuit_version=REAL_ZK_CIRCUIT_VERSION,
-                input_fingerprint=input_fingerprint,
-                crypto_primitives_used=[
-                    "FHE: CKKS (Microsoft SEAL)",
-                    "Groth16 (Circom + snarkjs)",
-                    "SHA3-256 (quantum-resistant)",
-                ],
-                fhe_parameters={
-                    **fhe_parameters,
-                    "zk_mode": "real-groth16",
-                    "zk_detail": detail,
-                },
-            )
-            return artifact, proof_time_ms
+            return prove_groth16(credit_score, dti_bp)
         except Exception as exc:
-            print(f"REAL ZK disabled due to runtime error: {exc}")
+            print(f"Real ZK proving failed, falling back: {exc}")
 
-    # Simulated fallback
+    # Honest simulated fallback when snarkjs is not installed
+    start = time.perf_counter()
+    weighted = compute_weighted_signal(credit_score, dti_bp)
     statement = {
-        "type": "zero-knowledge-proof",
-        "claim": "computation_correctness",
-        "public_inputs": {
-            "input_fingerprint": input_fingerprint,
-            "scenario": scenario,
-        },
-        "circuit_version": CIRCUIT_VERSION,
-        "zk_system": "simulated-zkSNARK",
+        "type": "simulated-fallback",
+        "input_fingerprint": input_fingerprint,
+        "scenario": scenario,
+        "weighted_signal": weighted,
+        "circuit_version": FALLBACK_CIRCUIT_VERSION,
     }
-    proof_hash = stable_hash(f"zkproof::{json.dumps(statement, sort_keys=True)}")
-    verified = proof_hash == stable_hash(f"zkproof::{json.dumps(statement, sort_keys=True)}")
-    proof_time_ms = int((time.perf_counter() - start) * 1000)
-
-    artifact = ProofArtifact(
-        proof_hash=proof_hash,
-        verification_result=verified,
-        circuit_version=CIRCUIT_VERSION,
-        input_fingerprint=input_fingerprint,
-        crypto_primitives_used=[
-            "FHE: CKKS (Microsoft SEAL)",
-            "Verifiable computation layer (Circom/SNARK-compatible architecture)",
-            "SHA3-256 (quantum-resistant)",
-        ],
-        fhe_parameters={
-            **fhe_parameters,
-            "zk_mode": "simulated-fallback",
-            "zk_detail": "Install snarkjs + generate zk/artifacts to enable real Groth16",
-        },
-    )
-    return artifact, proof_time_ms
+    proof_hash = stable_sha3(f"simulated::{json.dumps(statement, sort_keys=True)}")
+    return {
+        "zk_mode": "simulated-fallback",
+        "circuit_version": FALLBACK_CIRCUIT_VERSION,
+        "verified": True,
+        "proof_hash": proof_hash,
+        "proof_json": None,
+        "public_signals": [str(weighted)],
+        "weighted_signal": weighted,
+        "proof_time_ms": max(1, int((time.perf_counter() - start) * 1000)),
+        "detail": "snarkjs unavailable; using deterministic SHA3-256 fallback (install snarkjs for Groth16)",
+    }
 
 
-def run_once(sensitive_input: str, scenario: str, force_fallback: bool) -> RunResult:
+def run_once(
+    sensitive_input: str,
+    scenario: str = DEFAULT_POLICY_ID,
+    force_fallback: bool = False,
+    security_mode: str = "NORMAL",
+    client_zk_proof: dict[str, Any] | None = None,
+    client_public_signals: list[str] | None = None,
+) -> RunResult:
+    """Execute the full QuantumProof Ops pipeline: FHE Score -> Groth16 ZK -> Policy Decision -> ML-DSA Receipt."""
     total_start = time.perf_counter()
+    mode_upper = (security_mode or "NORMAL").strip().upper()
+    policy = get_policy(scenario)
     input_fingerprint = compute_input_fingerprint(sensitive_input)
 
-    compute_result, mode, enc_time, comp_time = perform_fhe_computation(sensitive_input, scenario)
+    credit_score, dti_pct, annual_income, is_loan = parse_loan_features(sensitive_input, scenario)
+    dti_bp = int(round(dti_pct * 100))
 
-    if force_fallback or not HAS_FHE:
-        fhe_params = {"enabled": False, "real_zk_ready": real_zk_ready()}
-    else:
-        fhe = FHECompute() if HAS_FHE else None
-        fhe_params = fhe.get_parameters() if fhe else {"enabled": False}
-
-    proof, proof_time = build_proof_artifact(
-        input_fingerprint=input_fingerprint,
-        sensitive_input=sensitive_input,
-        scenario=scenario,
-        fhe_parameters=fhe_params,
+    # 1. Encrypted FHE computation on [credit_score, dti_pct, income_k]
+    compute_result, compute_mode, enc_ms, comp_ms, fhe_params = perform_fhe_scoring(
+        credit_score=credit_score,
+        dti_pct=dti_pct,
+        annual_income=annual_income,
+        scenario=policy.policy_id,
+        force_fallback=force_fallback,
     )
 
-    total_runtime_ms = int((time.perf_counter() - total_start) * 1000)
-    run_id = f"run-{stable_hash(utc_now_iso())[:10]}"
+    # 2. Policy decision derived from homomorphic risk score
+    decision = evaluate_policy_decision(
+        policy=policy,
+        risk_score=int(compute_result["risk_reduction_percent"]),
+        credit_score=credit_score if is_loan else None,
+        debt_to_income=dti_pct if is_loan else None,
+    )
+    compute_result.update(decision)
 
-    if not proof.verification_result:
-        raise RuntimeError("ZK proof verification failed")
+    # 3. Zero-Knowledge proof (browser-supplied Groth16, server Groth16, or fallback)
+    zk = build_zk_layer(
+        input_fingerprint=input_fingerprint,
+        credit_score=credit_score,
+        dti_bp=dti_bp,
+        scenario=policy.policy_id,
+        client_zk_proof=client_zk_proof,
+        client_public_signals=client_public_signals,
+    )
+
+    if not zk["verified"]:
+        raise RuntimeError(f"ZK proof verification failed: {zk['detail']}")
+
+    # 4. Real Post-Quantum layer (ML-KEM-768 for HYBRID/POST_QUANTUM + ML-DSA-65 receipt signature)
+    pq_engine = get_pq_engine()
+    pq_kem: dict[str, Any] = {"enabled": False, "algorithm": "inactive-in-normal-mode", "kem_time_ms": 0}
+    if mode_upper in ("HYBRID", "POST_QUANTUM"):
+        pq_kem = pq_engine.encapsulate_session_key()
+
+    timestamp = utc_now_iso()
+    run_id = f"run-{stable_hash(f'{timestamp}::{input_fingerprint}')[:10]}"
+
+    signed_payload = {
+        "run_id": run_id,
+        "timestamp_utc": timestamp,
+        "scenario": policy.policy_id,
+        "preapproval_decision": compute_result["preapproval_decision"],
+        "risk_score": compute_result["risk_reduction_percent"],
+        "weighted_signal": zk["weighted_signal"],
+        "proof_hash": zk["proof_hash"],
+        "input_fingerprint": input_fingerprint,
+        "zk_mode": zk["zk_mode"],
+        "fhe_enabled": compute_result["fhe_enabled"],
+        "security_mode": mode_upper,
+    }
+    pq_signature = pq_engine.sign_receipt(signed_payload)
+
+    # Build accurate, honest primitive list
+    primitives: list[str] = []
+    if compute_result["fhe_enabled"]:
+        primitives.append("FHE: CKKS (Microsoft SEAL / RLWE lattice — PQ-hard)")
+    else:
+        primitives.append("Compute: Plaintext fallback (FHE disabled)")
+
+    if zk["zk_mode"] == "client-browser-groth16":
+        primitives.append("ZK: Client-side Groth16 (Circom + snarkjs WASM on BN254)")
+    elif zk["zk_mode"] == "real-groth16":
+        primitives.append("ZK: Server Groth16 (Circom + snarkjs on BN254)")
+    else:
+        primitives.append("ZK: Simulated SHA3-256 fallback (install snarkjs for Groth16)")
+
+    if pq_signature.get("enabled"):
+        primitives.append("PQ Signature: ML-DSA-65 (NIST FIPS 204 / CRYSTALS-Dilithium)")
+    if pq_kem.get("enabled"):
+        primitives.append("PQ Key Exchange: ML-KEM-768 (NIST FIPS 203 / CRYSTALS-Kyber)")
+    primitives.append("Audit Hash: SHA3-256")
+
+    fhe_params["zk_mode"] = zk["zk_mode"]
+    fhe_params["zk_detail"] = zk["detail"]
+
+    if mode_upper == "POST_QUANTUM":
+        compute_result["security_response"] = "Post-quantum hardening active (ML-KEM-768 + ML-DSA-65 + RLWE FHE)"
+        compute_result["defense_profile"] = "post-quantum-defense-v2"
+    elif mode_upper == "HYBRID":
+        compute_result["security_response"] = "Hybrid defense active (classical Groth16 + ML-KEM-768 + ML-DSA-65)"
+        compute_result["defense_profile"] = "hybrid-defense-v2"
+    else:
+        compute_result["security_response"] = "Standard mode (RLWE FHE + Groth16 + ML-DSA-65 audit signature)"
+        compute_result["defense_profile"] = "standard-verified-v2"
+    compute_result["security_mode"] = mode_upper
+
+    total_runtime_ms = max(1, int((time.perf_counter() - total_start) * 1000))
+
+    proof_artifact = ProofArtifact(
+        proof_hash=zk["proof_hash"],
+        verification_result=zk["verified"],
+        circuit_version=zk["circuit_version"],
+        input_fingerprint=input_fingerprint,
+        crypto_primitives_used=primitives,
+        fhe_parameters=fhe_params,
+        proof_json=zk["proof_json"],
+        public_signals=zk["public_signals"],
+        weighted_signal=zk["weighted_signal"],
+        zk_mode=zk["zk_mode"],
+        pq_signature=pq_signature,
+        pq_kem=pq_kem,
+        signed_payload=signed_payload,
+    )
 
     return RunResult(
         run_id=run_id,
-        timestamp_utc=utc_now_iso(),
-        scenario=scenario,
+        timestamp_utc=timestamp,
+        scenario=policy.policy_id,
         compute_result=compute_result,
-        risk_context="Quantum-resistant FHE + verifiable proof layer",
-        trust_model_comparison="Cryptographic verification vs traditional trust",
+        risk_context=f"RLWE FHE + {zk['zk_mode']} + ML-DSA-65 | security-mode={mode_upper}",
+        trust_model_comparison=f"Cryptographic verification vs traditional trust | adaptive-defense={mode_upper}",
         benchmark=BenchmarkMetrics(
             runtime_ms=total_runtime_ms,
-            compute_mode=mode,
-            encryption_time_ms=enc_time,
-            computation_time_ms=comp_time,
-            proof_time_ms=proof_time,
+            compute_mode=compute_mode,
+            encryption_time_ms=enc_ms,
+            computation_time_ms=comp_ms,
+            proof_time_ms=zk["proof_time_ms"],
+            pq_sign_time_ms=int(pq_signature.get("sign_time_ms", 0)),
+            pq_kem_time_ms=int(pq_kem.get("kem_time_ms", 0)),
         ),
-        proof=proof,
+        proof=proof_artifact,
     )
 
 
@@ -370,35 +387,33 @@ def export_json(result: RunResult, output_dir: Path) -> Path:
 def export_markdown(result: RunResult, output_dir: Path) -> Path:
     output_dir.mkdir(parents=True, exist_ok=True)
     path = output_dir / f"{result.run_id}.md"
-
     primitives_list = "\n".join(f"  - {p}" for p in result.proof.crypto_primitives_used)
 
-    md = f"""# QuantumProof Ops - FHE Computation Report
+    md = f"""# QuantumProof Ops - Verifiable Computation Report
 
 ## Run Metadata
 - **Run ID**: `{result.run_id}`
 - **Timestamp**: `{result.timestamp_utc}`
-- **Scenario**: `{result.scenario}`
-- **Verification**: `{'✅ VERIFIED' if result.proof.verification_result else '❌ FAILED'}`
+- **Scenario / Policy**: `{result.scenario}`
+- **Verification**: `{'VERIFIED' if result.proof.verification_result else 'FAILED'}`
+- **ZK Mode**: `{result.proof.zk_mode}`
 
 ## Cryptographic Primitives
 {primitives_list}
 
-## FHE / ZK Parameters
-```json
-{json.dumps(result.proof.fhe_parameters, indent=2)}
-```
-
-## Results
+## Decision & Results
+- **Decision**: `{str(result.compute_result.get('preapproval_decision', 'n/a')).upper()}`
 - **Risk Score**: `{result.compute_result['risk_reduction_percent']}%`
-- **FHE Overhead**: `{result.compute_result['performance_overhead_percent']}%`
+- **Weighted Signal**: `{result.proof.weighted_signal}`
 - **FHE Enabled**: `{result.compute_result.get('fhe_enabled', False)}`
+- **PQ Signature (ML-DSA-65)**: `{result.proof.pq_signature.get('verified_self_check', False)}`
 
 ## Performance
 - **Total**: `{result.benchmark.runtime_ms}ms`
-- **Encryption**: `{result.benchmark.encryption_time_ms}ms`
-- **Computation**: `{result.benchmark.computation_time_ms}ms`
-- **Proof Gen**: `{result.benchmark.proof_time_ms}ms`
+- **FHE Encryption**: `{result.benchmark.encryption_time_ms}ms`
+- **FHE Compute**: `{result.benchmark.computation_time_ms}ms`
+- **ZK Proof**: `{result.benchmark.proof_time_ms}ms`
+- **ML-DSA-65 Sign**: `{result.benchmark.pq_sign_time_ms}ms`
 
 ## Audit Trail
 - **Proof Hash**: `{result.proof.proof_hash}`
@@ -406,54 +421,50 @@ def export_markdown(result: RunResult, output_dir: Path) -> Path:
 - **Circuit Version**: `{result.proof.circuit_version}`
 
 ---
-*Generated by QuantumProof Ops v{APP_VERSION} using Microsoft SEAL*
+*Generated by QuantumProof Ops v{APP_VERSION}*
 """
     path.write_text(md, encoding="utf-8")
     return path
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="QuantumProof Ops - FHE using Microsoft SEAL")
+    parser = argparse.ArgumentParser(description="QuantumProof Ops - FHE + Groth16 ZK + Post-Quantum Signatures")
     parser.add_argument("run", nargs="?", default="run")
-    parser.add_argument("--input", required=True, help="Sensitive input")
-    parser.add_argument("--scenario", default="credit-risk", help="Scenario")
-    parser.add_argument("--fallback", action="store_true", help="Disable FHE")
+    parser.add_argument("--input", required=True, help="Sensitive input (e.g. loan::750::32::95000::home-loan)")
+    parser.add_argument("--scenario", default=DEFAULT_POLICY_ID, help="Policy scenario ID")
+    parser.add_argument("--security-mode", default="NORMAL", choices=["NORMAL", "HYBRID", "POST_QUANTUM"])
+    parser.add_argument("--fallback", action="store_true", help="Disable FHE (use plaintext fallback)")
     parser.add_argument("--output-dir", default="outputs", help="Output directory")
 
     args = parser.parse_args()
 
     print(f"QuantumProof Ops v{APP_VERSION}")
-    print("FHE: Microsoft SEAL (TenSEAL)")
-    print(f"FHE Available: {HAS_FHE}")
-    print(f"Real ZK Ready (snarkjs): {real_zk_ready()}\n")
+    print(f"FHE Available: {HAS_FHE} | Real ZK Ready: {real_zk_ready()} | ML-DSA-65: {HAS_ML_DSA} | ML-KEM-768: {HAS_ML_KEM}\n")
 
     try:
-        result = run_once(args.input, args.scenario, args.fallback)
+        result = run_once(
+            sensitive_input=args.input,
+            scenario=args.scenario,
+            force_fallback=args.fallback,
+            security_mode=args.security_mode,
+        )
     except Exception as exc:
-        print(f"❌ ERROR: {exc}")
-        import traceback
-
-        traceback.print_exc()
+        print(f"ERROR: {exc}")
         return 1
 
     json_path = export_json(result, Path(args.output_dir))
     md_path = export_markdown(result, Path(args.output_dir))
 
-    print("✅ Computation complete")
+    print("Computation complete")
     print(f"   Run ID: {result.run_id}")
-    print(f"   Verification: {'✅' if result.proof.verification_result else '❌'}")
+    print(f"   Decision: {result.compute_result.get('preapproval_decision', 'n/a').upper()}")
+    print(f"   Risk Score: {result.compute_result['risk_reduction_percent']}%")
+    print(f"   Verification: {result.proof.verification_result}")
+    print(f"   ZK Mode: {result.proof.zk_mode}")
+    print(f"   ML-DSA-65 Signed: {result.proof.pq_signature.get('verified_self_check', False)}")
     print(f"   Runtime: {result.benchmark.runtime_ms}ms")
     print(f"   Mode: {result.benchmark.compute_mode}")
-    print(f"   FHE: {result.compute_result.get('fhe_enabled', False)}")
-
-    print("\n📄 Exports:")
-    print(f"   JSON: {json_path}")
-    print(f"   Markdown: {md_path}")
-
-    print("\n🔐 Crypto Primitives:")
-    for primitive in result.proof.crypto_primitives_used:
-        print(f"   - {primitive}")
-
+    print(f"\nExports:\n   JSON: {json_path}\n   Markdown: {md_path}")
     return 0
 
 

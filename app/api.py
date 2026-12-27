@@ -1,37 +1,28 @@
 #!/usr/bin/env python3
-"""Flask API for QuantumProof Ops - connects UI to FHE backend."""
+"""Flask API for QuantumProof Ops - verifiable private compute + independent receipt verification."""
 
 from __future__ import annotations
 
+import os
+import sys
 from dataclasses import asdict
 from datetime import datetime, timezone
+from pathlib import Path
 
 from flask import Flask, jsonify, request
 from flask_cors import CORS
 
+_APP_DIR = str(Path(__file__).resolve().parent)
+if _APP_DIR not in sys.path:
+    sys.path.insert(0, _APP_DIR)
+
 from main import APP_VERSION, HAS_FHE, run_once
+from policies import DEFAULT_POLICY_ID, list_policies
+from pq_engine import HAS_ML_DSA, HAS_ML_KEM, get_pq_engine
+from zk_engine import load_verification_key, real_zk_ready, verify_groth16
 
 app = Flask(__name__)
 CORS(app)
-
-
-def derive_preapproval_decision(credit_score: int, debt_to_income: float, risk_score: int) -> dict:
-    """Return a simple private pre-approval decision signal."""
-    if credit_score >= 720 and debt_to_income <= 35 and risk_score <= 45:
-        decision = "approve"
-        reason = "Strong credit + healthy debt-to-income profile"
-    elif credit_score >= 640 and debt_to_income <= 45 and risk_score <= 70:
-        decision = "review"
-        reason = "Borderline profile; manual review recommended"
-    else:
-        decision = "decline"
-        reason = "Risk profile is above current pre-approval threshold"
-
-    return {
-        "preapproval_decision": decision,
-        "decision_reason": reason,
-        "privacy_note": "Decision generated from privacy-preserving computation. Raw credentials are not persisted.",
-    }
 
 
 def validate_loan_profile(loan_profile: dict) -> tuple[bool, str | None]:
@@ -53,20 +44,22 @@ def validate_loan_profile(loan_profile: dict) -> tuple[bool, str | None]:
 
 
 def simulate_quantum_threat(attack_type: str, current_mode: str) -> dict:
-    """Simulate quantum attack detection and adaptive security mode changes."""
+    """Simulate quantum threat escalation and trigger real ML-KEM-768 key encapsulation."""
     attack = (attack_type or "").strip().lower()
     previous_mode = (current_mode or "NORMAL").strip().upper()
 
     if attack == "grover":
         new_mode = "POST_QUANTUM" if previous_mode == "HYBRID" else "HYBRID"
         threat_level = "elevated"
-        detector_summary = "Abnormal key-search pattern resembles Grover-style acceleration"
+        detector_summary = "Grover-style quadratic search escalation (mitigated by 256-bit SHA3 & lattice key sizes)"
     elif attack == "shor":
         new_mode = "POST_QUANTUM"
         threat_level = "critical"
-        detector_summary = "Factoring/signature-break pattern resembles Shor-style capability"
+        detector_summary = "Shor-style factoring/discrete-log threat (breaks RSA/ECC/BN254; lattice KEM/DSA remain hard)"
     else:
         raise ValueError("attackType must be 'grover' or 'shor'")
+
+    kem_result = get_pq_engine().encapsulate_session_key()
 
     return {
         "attack_type": attack,
@@ -77,61 +70,57 @@ def simulate_quantum_threat(attack_type: str, current_mode: str) -> dict:
         "detector_summary": detector_summary,
         "auto_response": f"Security mode switched from {previous_mode} to {new_mode}",
         "post_quantum_stack": [
-            "CRYSTALS-Kyber (KEM path)",
-            "CRYSTALS-Dilithium (signature path)",
-            "SHA3-256 (hash hardening)",
+            "ML-KEM-768 (NIST FIPS 203 / Kyber)",
+            "ML-DSA-65 (NIST FIPS 204 / Dilithium)",
+            "RLWE CKKS FHE (Microsoft SEAL)",
+            "SHA3-256 (audit hashing)",
         ],
+        "kem_handshake": kem_result,
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
     }
 
 
-def apply_security_mode_effects(result_dict: dict, security_mode: str) -> None:
-    """Apply simulated adaptive-defense effects to output metrics."""
-    mode = (security_mode or "NORMAL").upper()
-    benchmark = result_dict["benchmark"]
-    compute_result = result_dict["compute_result"]
-
-    runtime_ms = int(benchmark.get("runtime_ms", 0))
-    overhead = int(compute_result.get("performance_overhead_percent", 0))
-
-    if mode == "HYBRID":
-        benchmark["runtime_ms"] = int(runtime_ms * 1.12)
-        compute_result["performance_overhead_percent"] = overhead + 300
-        compute_result["security_response"] = "Hybrid defense enabled (classical + post-quantum checks)"
-        compute_result["defense_profile"] = "hybrid-defense-v1"
-    elif mode == "POST_QUANTUM":
-        benchmark["runtime_ms"] = int(runtime_ms * 1.35)
-        compute_result["performance_overhead_percent"] = overhead + 800
-        compute_result["security_response"] = "Post-quantum hardening active (Kyber + Dilithium path)"
-        compute_result["defense_profile"] = "post-quantum-defense-v1"
-    else:
-        compute_result["security_response"] = "Standard monitoring mode"
-        compute_result["defense_profile"] = "normal-monitoring-v1"
-
-    compute_result["security_mode"] = mode
-
-
 @app.route("/api/status", methods=["GET"])
 def status():
+    pq = get_pq_engine().status()
     return jsonify(
         {
             "fhe_available": HAS_FHE,
+            "real_zk_ready": real_zk_ready(),
+            "ml_dsa_available": HAS_ML_DSA,
+            "ml_kem_available": HAS_ML_KEM,
+            "pq": pq,
             "version": APP_VERSION,
             "library": "Microsoft SEAL (TenSEAL)" if HAS_FHE else "None",
+            "policies_count": len(list_policies()),
             "status": "ready",
         }
     )
 
 
+@app.route("/api/policies", methods=["GET"])
+def policies():
+    return jsonify({"success": True, "policies": list_policies()})
+
+
+@app.route("/api/zk/vkey", methods=["GET"])
+def zk_vkey():
+    vkey = load_verification_key()
+    if not vkey:
+        return jsonify({"success": False, "error": "verification_key.json not found"}), 404
+    return jsonify({"success": True, "verification_key": vkey})
+
+
 @app.route("/api/compute", methods=["POST"])
 def compute():
-    """Run private computation and return verification-gated result."""
+    """Run verifiable private computation (FHE + Groth16 ZK + ML-DSA-65 receipt)."""
     try:
         data = request.get_json() or {}
-        scenario = data.get("scenario", "private-loan-preapproval")
-        force_fallback = data.get("forceFallback", False)
+        scenario = data.get("scenario", DEFAULT_POLICY_ID)
+        force_fallback = bool(data.get("forceFallback", False))
         security_mode = str(data.get("securityMode", "NORMAL")).upper()
-
+        client_zk_proof = data.get("clientZkProof")
+        client_public_signals = data.get("clientPublicSignals")
         loan_profile = data.get("loanProfile")
 
         if loan_profile:
@@ -143,47 +132,87 @@ def compute():
             debt_to_income = float(loan_profile["debtToIncome"])
             annual_income = float(loan_profile["annualIncome"])
             purpose = str(loan_profile.get("purpose", "general")).strip() or "general"
-
-            # Keep raw values in-memory only; serialize to one transient sensitive string.
-            sensitive_input = (
-                f"loan::{credit_score}::{debt_to_income:.2f}::{annual_income:.2f}::{purpose}"
-            )
+            sensitive_input = f"loan::{credit_score}::{debt_to_income:.2f}::{annual_income:.2f}::{purpose}"
         else:
             sensitive_input = data.get("sensitiveInput", "")
             if not sensitive_input:
                 return jsonify({"success": False, "error": "sensitiveInput or loanProfile required"}), 400
 
-        result = run_once(sensitive_input, scenario, force_fallback)
-        result_dict = asdict(result)
-
-        if loan_profile:
-            decision = derive_preapproval_decision(
-                credit_score=credit_score,
-                debt_to_income=debt_to_income,
-                risk_score=int(result_dict["compute_result"]["risk_reduction_percent"]),
-            )
-            result_dict["compute_result"].update(decision)
-            result_dict["compute_result"]["model"] = "private-loan-preapproval-v1"
-
-        apply_security_mode_effects(result_dict, security_mode)
-        result_dict["risk_context"] = f"{result_dict['risk_context']} | security-mode={security_mode}"
-        result_dict["trust_model_comparison"] = (
-            f"{result_dict['trust_model_comparison']} | adaptive-defense={security_mode}"
+        result = run_once(
+            sensitive_input=sensitive_input,
+            scenario=scenario,
+            force_fallback=force_fallback,
+            security_mode=security_mode,
+            client_zk_proof=client_zk_proof,
+            client_public_signals=client_public_signals,
         )
-
-        return jsonify({"success": True, "result": result_dict})
-    except Exception as exc:  # pragma: no cover - demo API resilience path
+        return jsonify({"success": True, "result": asdict(result)})
+    except Exception as exc:
         return jsonify({"success": False, "error": str(exc)}), 500
+
+
+@app.route("/api/verify", methods=["POST"])
+def verify_receipt():
+    """Independently verify a receipt's ML-DSA-65 post-quantum signature and Groth16 ZK proof."""
+    try:
+        data = request.get_json() or {}
+        signed_payload = data.get("signedPayload")
+        pq_signature_b64 = data.get("pqSignatureB64")
+        pq_public_key_b64 = data.get("pqPublicKeyB64")
+        proof_json = data.get("proofJson")
+        public_signals = data.get("publicSignals")
+
+        if not signed_payload or not isinstance(signed_payload, dict):
+            return jsonify({"success": False, "error": "signedPayload object is required"}), 400
+
+        checks: dict[str, dict] = {}
+        overall_valid = True
+
+        # 1. Verify ML-DSA-65 post-quantum signature
+        if pq_signature_b64:
+            sig_ok, sig_detail = get_pq_engine().verify_receipt(
+                signed_payload=signed_payload,
+                signature_b64=pq_signature_b64,
+                public_key_b64=pq_public_key_b64,
+            )
+            checks["ml_dsa_65"] = {"valid": sig_ok, "detail": sig_detail}
+            overall_valid = overall_valid and sig_ok
+        else:
+            checks["ml_dsa_65"] = {"valid": False, "detail": "No ML-DSA-65 signature provided"}
+            overall_valid = False
+
+        # 2. Verify Groth16 ZK proof if included
+        if proof_json is not None and public_signals is not None:
+            zk_ok, zk_detail = verify_groth16(proof_json, public_signals)
+            checks["groth16_zk"] = {"valid": zk_ok, "detail": zk_detail}
+            overall_valid = overall_valid and zk_ok
+        else:
+            checks["groth16_zk"] = {
+                "valid": None,
+                "detail": "No Groth16 proof.json included in request (signature-only verification)",
+            }
+
+        return jsonify(
+            {
+                "success": True,
+                "overall_valid": overall_valid,
+                "checks": checks,
+                "verified_at_utc": datetime.now(timezone.utc).isoformat(),
+            }
+        )
+    except Exception as exc:
+        return jsonify({"success": False, "error": str(exc)}), 400
 
 
 @app.route("/api/quantum/simulate", methods=["POST"])
 def quantum_simulate():
-    """Simulated quantum attack detection and adaptive defense response."""
+    """Simulate quantum threat escalation and run real ML-KEM-768 key encapsulation."""
     try:
         data = request.get_json() or {}
-        attack_type = data.get("attackType")
-        current_mode = data.get("currentMode", "NORMAL")
-        simulation = simulate_quantum_threat(attack_type, current_mode)
+        simulation = simulate_quantum_threat(
+            attack_type=data.get("attackType"),
+            current_mode=data.get("currentMode", "NORMAL"),
+        )
         return jsonify({"success": True, "simulation": simulation})
     except Exception as exc:
         return jsonify({"success": False, "error": str(exc)}), 400
@@ -191,11 +220,21 @@ def quantum_simulate():
 
 @app.route("/api/health", methods=["GET"])
 def health():
-    return jsonify({"status": "healthy", "fhe_enabled": HAS_FHE})
+    return jsonify(
+        {
+            "status": "healthy",
+            "fhe_enabled": HAS_FHE,
+            "real_zk_ready": real_zk_ready(),
+            "ml_dsa_available": HAS_ML_DSA,
+            "ml_kem_available": HAS_ML_KEM,
+        }
+    )
 
 
 if __name__ == "__main__":
+    port = int(os.getenv("PORT", "5001"))
+    debug = os.getenv("FLASK_DEBUG", "0") == "1"
     print(f"QuantumProof Ops API v{APP_VERSION}")
-    print(f"FHE Available: {HAS_FHE}")
-    print("Starting server at http://localhost:5001")
-    app.run(debug=True, port=5001, host="0.0.0.0")
+    print(f"FHE: {HAS_FHE} | Real ZK: {real_zk_ready()} | ML-DSA-65: {HAS_ML_DSA} | ML-KEM-768: {HAS_ML_KEM}")
+    print(f"Starting server at http://localhost:{port}")
+    app.run(debug=debug, port=port, host="0.0.0.0")

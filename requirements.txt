@@ -1,7 +1,10 @@
-# Real cryptographic libraries for hackathon
-tenseal>=0.3.14  # Fully Homomorphic Encryption (Microsoft SEAL wrapper) - WORKING!
-numpy>=1.21.0    # Required for TenSEAL
+# Real cryptographic libraries
+tenseal>=0.3.14       # Fully Homomorphic Encryption (Microsoft SEAL CKKS)
+numpy>=1.21.0         # Numerical support for TenSEAL
+dilithium-py>=1.5.0   # NIST FIPS 204 ML-DSA (Dilithium) post-quantum signatures
+kyber-py>=1.2.0       # NIST FIPS 203 ML-KEM (Kyber) post-quantum key encapsulation
 
-# Web API
-flask>=3.0.0       # Web framework for API
-flask-cors>=4.0.0  # CORS support for frontend
+# Web API & production WSGI server
+flask>=3.0.0          # Web framework for API
+flask-cors>=4.0.0     # CORS support for frontend
+gunicorn>=23.0.0      # Production WSGI server

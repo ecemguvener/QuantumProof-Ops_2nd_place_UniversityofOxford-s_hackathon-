@@ -5,7 +5,7 @@ services:
     plan: free
     rootDir: .
     buildCommand: pip install -r requirements.txt
-    startCommand: cd app && python3 api.py
+    startCommand: gunicorn --chdir app --bind 0.0.0.0:$PORT --workers 2 --timeout 120 api:app
     healthCheckPath: /api/health
     envVars:
       - key: PYTHON_VERSION
