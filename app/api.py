@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import asdict
 from datetime import datetime, timezone
 
@@ -12,7 +13,12 @@ from flask_cors import CORS
 from main import APP_VERSION, HAS_FHE, run_once
 
 app = Flask(__name__)
-CORS(app)
+_allowed_origins = [
+    origin.strip()
+    for origin in os.environ.get("ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",")
+    if origin.strip()
+]
+CORS(app, resources={r"/api/*": {"origins": _allowed_origins}})
 
 
 def derive_preapproval_decision(credit_score: int, debt_to_income: float, risk_score: int) -> dict:
