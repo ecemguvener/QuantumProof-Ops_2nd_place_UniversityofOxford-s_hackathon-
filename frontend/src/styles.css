@@ -977,3 +977,80 @@ input:focus-visible {
   font-weight: 700;
   color: #e4f1ff;
 }
+
+select {
+  width: 100%;
+  margin-top: 6px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #0b1024;
+  color: var(--ink);
+  padding: 10px;
+  font-family: 'Space Grotesk', sans-serif;
+  font-size: 0.95rem;
+}
+
+.copy-toast {
+  margin: 4px 0 8px;
+  font-size: 0.85rem;
+  color: var(--good);
+  font-family: 'IBM Plex Mono', monospace;
+}
+
+.verify-panel {
+  margin-top: 16px;
+}
+
+.verify-outcome {
+  margin-top: 16px;
+  padding: 16px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+}
+
+.verify-ok {
+  border-color: var(--good);
+  background: rgba(77, 226, 168, 0.08);
+}
+
+.verify-fail {
+  border-color: var(--bad);
+  background: rgba(255, 111, 127, 0.09);
+}
+
+.verify-checks-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
+  margin-top: 12px;
+}
+
+.verify-check-card {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 12px;
+  background: rgba(8, 13, 28, 0.72);
+}
+
+.verify-check-card h4 {
+  margin: 0 0 6px;
+  font-size: 0.9rem;
+}
+
+.good-text {
+  color: var(--good);
+  font-weight: 700;
+  margin: 4px 0;
+}
+
+.bad-text {
+  color: var(--bad);
+  font-weight: 700;
+  margin: 4px 0;
+}
+
+.btn-warn {
+  background: rgba(255, 111, 127, 0.16);
+  border-color: var(--bad);
+  color: #ffd5da;
+}
